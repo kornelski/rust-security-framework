@@ -26,14 +26,6 @@ use std::os::raw::c_void;
 use std::ptr::addr_of;
 use sys::AuthorizationExternalForm;
 
-macro_rules! optional_str_to_cfref {
-    ($string:ident) => {{
-        $string
-            .map(CFString::new)
-            .map_or(std::ptr::null(), |cfs| cfs.as_concrete_TypeRef())
-    }};
-}
-
 macro_rules! cstring_or_err {
     ($x:expr) => {{
         CString::new($x).map_err(|_| Error::from_code(errSecConversionError))
@@ -444,14 +436,18 @@ impl Authorization {
             },
         };
 
+        // Keep both owned strings alive until AuthorizationRightSet returns.
+        let description_cfstring = description.map(CFString::new);
+        let locale_cfstring = locale.map(CFString::new);
+
         let status = unsafe {
             sys::AuthorizationRightSet(
                 self.handle,
                 name.as_ptr(),
                 definition_ref,
-                optional_str_to_cfref!(description),
+                description_cfstring.as_ref().map_or(std::ptr::null(), |cfs| cfs.as_concrete_TypeRef()),
                 bundle.unwrap_or(std::ptr::null_mut()),
-                optional_str_to_cfref!(locale),
+                locale_cfstring.as_ref().map_or(std::ptr::null(), |cfs| cfs.as_concrete_TypeRef()),
             )
         };
 
