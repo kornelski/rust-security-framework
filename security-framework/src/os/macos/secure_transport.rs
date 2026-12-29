@@ -16,6 +16,21 @@ use crate::secure_transport::{MidHandshakeSslStream, SslContext};
 pub trait SslContextExt {
     /// Returns the DER encoded data specifying the parameters used for
     /// Diffie-Hellman key exchange.
+    ///
+    /// A borrowed result prevents mutation through the same settings view:
+    ///
+    /// ```compile_fail
+    /// use security_framework::base::Result;
+    /// use security_framework::os::macos::secure_transport::SslContextExt;
+    /// use security_framework::secure_transport::SslContextMut;
+    ///
+    /// fn mutate_borrowed(context: &mut SslContextMut<'_>, next: &[u8]) -> Result<()> {
+    ///     let previous = context.diffie_hellman_params()?;
+    ///     context.set_diffie_hellman_params(next)?;
+    ///     std::hint::black_box(previous);
+    ///     Ok(())
+    /// }
+    /// ```
     fn diffie_hellman_params(&self) -> Result<Option<&[u8]>>;
 
     /// Sets the parameters used for Diffie-Hellman key exchange, in the
