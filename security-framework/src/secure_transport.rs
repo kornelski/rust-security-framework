@@ -74,9 +74,8 @@
 #![allow(clippy::result_large_err)]
 #[allow(unused_imports)]
 use core_foundation::array::{CFArray, CFArrayRef};
-use core_foundation::base::{Boolean, TCFType};
+use core_foundation::base::{Boolean, CFEqual, CFRelease, TCFType};
 use core_foundation::string::CFString;
-use core_foundation::{declare_TCFType, impl_TCFType};
 use core_foundation_sys::base::{kCFAllocatorDefault, OSStatus};
 use std::os::raw::c_void;
 
@@ -93,6 +92,7 @@ use std::fmt;
 use std::io;
 use std::io::prelude::*;
 use std::marker::PhantomData;
+use std::ops::Deref;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::result;
@@ -190,9 +190,9 @@ impl<S> MidHandshakeSslStream<S> {
         self.stream.context()
     }
 
-    /// Returns a mutable reference to the `SslContext` of the stream.
+    /// Returns a mutable settings view of the stream's `SslContext`.
     #[inline(always)]
-    pub fn context_mut(&mut self) -> &mut SslContext {
+    pub fn context_mut(&mut self) -> SslContextMut<'_> {
         self.stream.context_mut()
     }
 
@@ -401,12 +401,94 @@ impl SslProtocol {
     pub const UNKNOWN: Self = Self(kSSLProtocolUnknown);
 }
 
-declare_TCFType! {
-    /// A Secure Transport SSL/TLS context object.
-    SslContext, SSLContextRef
+/// A uniquely owned Secure Transport SSL/TLS context object.
+///
+/// Native-backed byte borrows remain valid until this owner is mutably borrowed
+/// or dropped. Contexts cannot be cloned, shared between threads, or converted
+/// through generic Core Foundation wrappers and containers.
+///
+/// ```compile_fail
+/// use security_framework::secure_transport::SslContext;
+///
+/// fn duplicate(context: &SslContext) -> SslContext {
+///     SslContext::clone(context)
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use core_foundation::base::TCFType;
+/// use security_framework::secure_transport::SslContext;
+///
+/// fn erase(context: &SslContext) {
+///     let _ = context.as_CFType();
+/// }
+/// ```
+pub struct SslContext(SSLContextRef);
+
+impl Drop for SslContext {
+    fn drop(&mut self) {
+        // The private field is a non-null, uniquely owned create-rule reference.
+        unsafe { CFRelease(self.0.cast()) }
+    }
 }
 
-impl_TCFType!(SslContext, SSLContextRef, SSLContextGetTypeID);
+impl PartialEq for SslContext {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { CFEqual(self.0.cast(), other.0.cast()) != 0 }
+    }
+}
+
+impl Eq for SslContext {}
+
+/// Exclusive access to a context's settings without access to its owner.
+///
+/// This view cannot replace, extract, or clone the context owned by a stream.
+/// It deliberately provides shared dereferencing only. Borrowed getter results
+/// borrow the view for their use, rather than its original lifetime.
+///
+/// ```compile_fail
+/// use security_framework::secure_transport::{SslContext, SslStream};
+///
+/// fn replace<S>(stream: &mut SslStream<S>, replacement: SslContext) {
+///     let mut context = stream.context_mut();
+///     let _ = std::mem::replace(&mut *context, replacement);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use security_framework::base::Result;
+/// use security_framework::secure_transport::SslContextMut;
+///
+/// fn mutate_borrowed(context: &mut SslContextMut<'_>, next: &[u8]) -> Result<()> {
+///     let previous = context.peer_id()?;
+///     context.set_peer_id(next)?;
+///     std::hint::black_box(previous);
+///     Ok(())
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use security_framework::base::Result;
+/// use security_framework::secure_transport::SslContextMut;
+///
+/// fn extend<'a>(context: &SslContextMut<'a>) -> Result<Option<&'a [u8]>> {
+///     context.peer_id()
+/// }
+/// ```
+#[derive(Debug)]
+pub struct SslContextMut<'a> {
+    inner: &'a mut SslContext,
+    // A settings view must not migrate independently of an attached stream.
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl Deref for SslContextMut<'_> {
+    type Target = SslContext;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+    }
+}
 
 impl fmt::Debug for SslContext {
     #[cold]
@@ -419,7 +501,8 @@ impl fmt::Debug for SslContext {
     }
 }
 
-unsafe impl Sync for SslContext {}
+// Retains the existing assumption that a uniquely owned native context may
+// move between threads. This does not permit concurrent access through &Self.
 unsafe impl Send for SslContext {}
 
 #[cfg(target_os = "macos")]
@@ -458,8 +541,17 @@ impl SslContext {
     pub fn new(side: SslProtocolSide, type_: SslConnectionType) -> Result<Self> {
         unsafe {
             let ctx = SSLCreateContext(kCFAllocatorDefault, side.0, type_.0);
+            if ctx.is_null() {
+                return Err(Error::from_code(errSSLInternal));
+            }
             Ok(Self(ctx))
         }
+    }
+
+    /// Borrows the settings without exposing the context owner.
+    #[inline]
+    pub fn settings_mut(&mut self) -> SslContextMut<'_> {
+        SslContextMut { inner: self, _not_send_sync: PhantomData }
     }
 
     /// Sets the fully qualified domain name of the peer.
@@ -784,6 +876,141 @@ impl SslContext {
     }
 }
 
+impl SslContextMut<'_> {
+    /// Forwards to [`SslContext::set_peer_domain_name`].
+    #[inline]
+    pub fn set_peer_domain_name(&mut self, peer_name: &str) -> Result<()> {
+        self.inner.set_peer_domain_name(peer_name)
+    }
+
+    /// Forwards to [`SslContext::set_certificate`].
+    #[inline]
+    pub fn set_certificate(&mut self, identity: &SecIdentity, certs: &[SecCertificate]) -> Result<()> {
+        self.inner.set_certificate(identity, certs)
+    }
+
+    /// Forwards to [`SslContext::set_peer_id`].
+    #[inline]
+    pub fn set_peer_id(&mut self, peer_id: &[u8]) -> Result<()> {
+        self.inner.set_peer_id(peer_id)
+    }
+
+    /// Forwards to [`SslContext::set_enabled_ciphers`].
+    #[inline]
+    pub fn set_enabled_ciphers(&mut self, ciphers: &[CipherSuite]) -> Result<()> {
+        self.inner.set_enabled_ciphers(ciphers)
+    }
+
+    /// Forwards to [`SslContext::set_client_side_authenticate`].
+    #[inline]
+    pub fn set_client_side_authenticate(&mut self, auth: SslAuthenticate) -> Result<()> {
+        self.inner.set_client_side_authenticate(auth)
+    }
+
+    /// Forwards to [`SslContext::set_protocol_version_max`].
+    #[inline]
+    pub fn set_protocol_version_max(&mut self, max_version: SslProtocol) -> Result<()> {
+        self.inner.set_protocol_version_max(max_version)
+    }
+
+    /// Forwards to [`SslContext::set_protocol_version_min`].
+    #[inline]
+    pub fn set_protocol_version_min(&mut self, min_version: SslProtocol) -> Result<()> {
+        self.inner.set_protocol_version_min(min_version)
+    }
+
+    /// Forwards to [`SslContext::set_alpn_protocols`].
+    #[inline]
+    pub fn set_alpn_protocols(&mut self, protocols: &[impl AsRef<str>]) -> Result<()> {
+        self.inner.set_alpn_protocols(protocols)
+    }
+
+    /// Forwards to [`SslContext::set_session_tickets_enabled`].
+    #[inline]
+    pub fn set_session_tickets_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.inner.set_session_tickets_enabled(enabled)
+    }
+
+    /// Forwards to [`SslContext::set_break_on_server_auth`].
+    #[inline]
+    pub fn set_break_on_server_auth(&mut self, value: bool) -> Result<()> {
+        self.inner.set_break_on_server_auth(value)
+    }
+
+    /// Forwards to [`SslContext::set_break_on_cert_requested`].
+    #[inline]
+    pub fn set_break_on_cert_requested(&mut self, value: bool) -> Result<()> {
+        self.inner.set_break_on_cert_requested(value)
+    }
+
+    /// Forwards to [`SslContext::set_break_on_client_auth`].
+    #[inline]
+    pub fn set_break_on_client_auth(&mut self, value: bool) -> Result<()> {
+        self.inner.set_break_on_client_auth(value)
+    }
+
+    /// Forwards to [`SslContext::set_false_start`].
+    #[inline]
+    pub fn set_false_start(&mut self, value: bool) -> Result<()> {
+        self.inner.set_false_start(value)
+    }
+
+    /// Forwards to [`SslContext::set_send_one_byte_record`].
+    #[inline]
+    pub fn set_send_one_byte_record(&mut self, value: bool) -> Result<()> {
+        self.inner.set_send_one_byte_record(value)
+    }
+
+}
+
+#[cfg(target_os = "macos")]
+impl crate::os::macos::secure_transport::SslContextExt for SslContextMut<'_> {
+    fn diffie_hellman_params(&self) -> Result<Option<&[u8]>> {
+        crate::os::macos::secure_transport::SslContextExt::diffie_hellman_params(&*self.inner)
+    }
+
+    fn set_diffie_hellman_params(&mut self, dh_params: &[u8]) -> Result<()> {
+        crate::os::macos::secure_transport::SslContextExt::set_diffie_hellman_params(&mut *self.inner, dh_params)
+    }
+
+    fn certificate_authorities(&self) -> Result<Option<Vec<SecCertificate>>> {
+        crate::os::macos::secure_transport::SslContextExt::certificate_authorities(&*self.inner)
+    }
+
+    fn set_certificate_authorities(&mut self, certs: &[SecCertificate]) -> Result<()> {
+        crate::os::macos::secure_transport::SslContextExt::set_certificate_authorities(&mut *self.inner, certs)
+    }
+
+    fn add_certificate_authorities(&mut self, certs: &[SecCertificate]) -> Result<()> {
+        crate::os::macos::secure_transport::SslContextExt::add_certificate_authorities(&mut *self.inner, certs)
+    }
+
+    fn allow_server_identity_change(&self) -> Result<bool> {
+        crate::os::macos::secure_transport::SslContextExt::allow_server_identity_change(&*self.inner)
+    }
+
+    fn set_allow_server_identity_change(&mut self, value: bool) -> Result<()> {
+        crate::os::macos::secure_transport::SslContextExt::set_allow_server_identity_change(&mut *self.inner, value)
+    }
+
+    fn fallback(&self) -> Result<bool> {
+        crate::os::macos::secure_transport::SslContextExt::fallback(&*self.inner)
+    }
+
+    fn set_fallback(&mut self, value: bool) -> Result<()> {
+        crate::os::macos::secure_transport::SslContextExt::set_fallback(&mut *self.inner, value)
+    }
+
+    fn break_on_client_hello(&self) -> Result<bool> {
+        crate::os::macos::secure_transport::SslContextExt::break_on_client_hello(&*self.inner)
+    }
+
+    fn set_break_on_client_hello(&mut self, value: bool) -> Result<()> {
+        crate::os::macos::secure_transport::SslContextExt::set_break_on_client_hello(&mut *self.inner, value)
+    }
+
+}
+
 struct Connection<S> {
     stream: S,
     err: Option<io::Error>,
@@ -968,10 +1195,10 @@ impl<S> SslStream<S> {
         &self.ctx
     }
 
-    /// Returns a mutable reference to the `SslContext` of the stream.
+    /// Returns a mutable settings view of the stream's `SslContext`.
     #[inline(always)]
-    pub fn context_mut(&mut self) -> &mut SslContext {
-        &mut self.ctx
+    pub fn context_mut(&mut self) -> SslContextMut<'_> {
+        self.ctx.settings_mut()
     }
 
     /// Shuts down the connection.
@@ -992,7 +1219,7 @@ impl<S> SslStream<S> {
             let ret = SSLGetConnection(self.ctx.0, &mut conn);
             assert!(ret == errSecSuccess);
 
-            &mut *(conn as *mut Connection<S>)
+            &*(conn as *const Connection<S>)
         }
     }
 
